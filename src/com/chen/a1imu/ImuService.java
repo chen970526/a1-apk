@@ -76,12 +76,13 @@ public class ImuService extends Service implements SensorEventListener {
         if (e.sensor.getType() != Sensor.TYPE_ACCELEROMETER) return;
         acc = e.values.clone();
         if (!recording) return;
-        long now = System.currentTimeMillis();
-        if (now - lastT < 10) return;
-        lastT = now;
+        long mono = e.timestamp / 1000000L; // 传感器硬件时间戳(ns,同elapsedRealtime时钟域)，非收包时间
+        if (mono - lastT < 10) return;
+        lastT = mono;
+        long now = System.currentTimeMillis() - (SystemClock.elapsedRealtime() - mono);
         String s = String.format(Locale.US,
             "{\"seq\":%d,\"t\":%d,\"mono\":%d,\"gyro\":[%.3f,%.3f,%.3f],\"acc\":[%.3f,%.3f,%.3f]}",
-            seq++, now, SystemClock.elapsedRealtime(), gyro[0], gyro[1], gyro[2], acc[0], acc[1], acc[2]);
+            seq++, now, mono, gyro[0], gyro[1], gyro[2], acc[0], acc[1], acc[2]);
         buf.add(s); all.add(s);
     }
     public void onAccuracyChanged(Sensor s, int a) {}
@@ -110,14 +111,14 @@ public class ImuService extends Service implements SensorEventListener {
         long lastPing = 0, lastStat = 0, lastStaleLog = 0;
         while (running) {
             try {
-                Thread.sleep(100);
+                Thread.sleep(50);
                 // Send if EITHER queue has data (screen-off sensor throttling must not
                 // strand A1 frames), chunked so one WS message stays well under the
                 // ESP32 16KB receive cap -- an oversized batch was dropped whole.
                 while (out != null && (!buf.isEmpty() || !a1Buf.isEmpty())) {
                     List<String> batch; List<String> a1batch;
                     synchronized (buf) { int n = Math.min(30, buf.size()); batch = new ArrayList<>(buf.subList(0, n)); buf.subList(0, n).clear(); }
-                    synchronized (a1Buf) { int n = Math.min(3, a1Buf.size()); a1batch = new ArrayList<>(a1Buf.subList(0, n)); a1Buf.subList(0, n).clear(); }
+                    synchronized (a1Buf) { int n = Math.min(6, a1Buf.size()); a1batch = new ArrayList<>(a1Buf.subList(0, n)); a1Buf.subList(0, n).clear(); }
                     String msg = "{\"type\":\"imu\",\"seq\":" + (++batchSeq) +
                         ",\"mono\":" + SystemClock.elapsedRealtime() + ",\"wall\":" + System.currentTimeMillis() +
                         ",\"rtt\":" + (rtt < 0 ? "null" : rtt) + ",\"offset\":" + offset +
@@ -153,7 +154,7 @@ public class ImuService extends Service implements SensorEventListener {
                 MainActivity.log("WS connecting " + host + ":" + port);
                 sock = new Socket(host, port);
                 sock.setTcpNoDelay(true);
-                sock.setKeepAlive(true);
+                sock.setKeepAlive(true); sock.setSoTimeout(5000);
                 try { sock.setReceiveBufferSize(262144); sock.setSendBufferSize(262144); } catch (Exception ignored) {}
                 out = new BufferedOutputStream(sock.getOutputStream(), 65536);
                 InputStream in = new BufferedInputStream(sock.getInputStream(), 65536);
@@ -169,7 +170,7 @@ public class ImuService extends Service implements SensorEventListener {
                     matched = (c == "\r\n\r\n".charAt(matched)) ? matched + 1 : (c == '\r' ? 1 : 0);
                 }
                 MainActivity.log("WS handshake ok head=" + head.toString().split("\r\n")[0]);
-                sendText("{\"role\":\"phone\"}");
+                sendText("{\"role\":\"phone\",\"recording\":" + recording + "}");
                 sendText("{\"type\":\"log\",\"msg\":\"phone connected\"}");
                 MainActivity.log("WS connected role=phone sent");
                 MainActivity.setStatus("已连接 " + addr + "，等待开始录制");
@@ -210,7 +211,7 @@ public class ImuService extends Service implements SensorEventListener {
                 MainActivity.setStatus("连接断开，3秒重连: " + e.getMessage());
             }
             out = null;
-            try { Thread.sleep(3000); } catch (Exception ignored) {}
+            try { Thread.sleep(recording ? 500 : 2000); } catch (Exception ignored) {} // 录制中断线快速重连
         }
     }
     private long extractLong(String s, String key) {
@@ -223,7 +224,7 @@ public class ImuService extends Service implements SensorEventListener {
         try {
             String json = "{\"device\":\"phone-apk\",\"count\":" + all.size() +
                 ",\"units\":{\"gyro\":\"deg/s\",\"acc\":\"m/s2\"},\"sync\":{\"rtt_ms\":" + rtt +
-                ",\"clock_offset_ms\":" + offset + "},\"data\":[" + String.join(",", all) + "]}";
+                ",\"clock_offset_ms\":" + offset + "},\"imu\":[" + String.join(",", all) + "],\"a1\":[" + String.join(",", allA1) + "],\"data\":[" + String.join(",", all) + "]}";
             android.content.ContentValues cv = new android.content.ContentValues();
             String name = "imu-" + System.currentTimeMillis() + ".json";
             cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, name);
